@@ -1,0 +1,17 @@
+{
+  "name": "Movet Technologies Limited",
+  "short_name": "Movet Tech",
+  "description": "Custom and ready-made hybrid solar power, inverter backup, and electrical systems by Movet Technologies Limited.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0038A8",
+  "icons": [
+    {
+      "src": "/assets/aistudio/1796470853248_ccd300c4.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    }
+  ]
+}
