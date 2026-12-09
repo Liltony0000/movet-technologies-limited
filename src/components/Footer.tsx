@@ -134,18 +134,8 @@ export function Footer({ onNavigateView, onOpenQuote }: FooterProps) {
           <p>
             &copy; {new Date().getFullYear()} Movet Technologies Limited. All rights reserved.
           </p>
-          <div className="flex items-center gap-4">
+          <div>
             <span>Engineered for safety, clarity, and uninterrupted power.</span>
-            <a
-              href="/admin"
-              onClick={(e) => {
-                e.preventDefault();
-                onNavigateView('admin');
-              }}
-              className="text-slate-500 hover:text-slate-300 underline underline-offset-4 transition-colors"
-            >
-              Staff Admin
-            </a>
           </div>
         </div>
       </div>
