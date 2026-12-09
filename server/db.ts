@@ -1,9 +1,10 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import postgres from 'postgres';
 import type {
   BudgetTier,
+  AdminCustomerAccount,
   CustomerInquiry,
   CustomerProfile,
   InquiryStatus,
@@ -15,45 +16,45 @@ import type {
   SystemProduct,
 } from '../src/types.ts';
 
-function resolveWritableDataDir(): { dir: string; ephemeral: boolean } {
-  const explicitDir = (process.env.DATA_DIR || '').trim();
-  const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+type QueryValue = string | number | null;
 
+const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+const postgresUrl = (
+  process.env.POSTGRES_URL ||
+  process.env.DATABASE_URL ||
+  process.env.POSTGRES_PRISMA_URL ||
+  ''
+).trim();
+
+if (isVercel && !postgresUrl) {
+  throw new Error(
+    'Persistent storage is required on Vercel. Configure POSTGRES_URL or DATABASE_URL.'
+  );
+}
+
+const postgresClient = postgresUrl
+  ? postgres(postgresUrl, { max: 1, prepare: false, ssl: 'require', connect_timeout: 10 })
+  : null;
+let sqliteDb: DatabaseSync | null = null;
+
+function resolveWritableDataDir(): string {
+  const explicitDir = (process.env.DATA_DIR || '').trim();
   if (explicitDir) {
     if (!fs.existsSync(explicitDir)) {
       fs.mkdirSync(explicitDir, { recursive: true });
     }
-    return { dir: explicitDir, ephemeral: isVercel };
+    return explicitDir;
   }
 
-  if (!isVercel) {
-    try {
-      const localDir = path.resolve(process.cwd(), 'data');
-      if (!fs.existsSync(localDir)) {
-        fs.mkdirSync(localDir, { recursive: true });
-      }
-      fs.accessSync(localDir, fs.constants.W_OK);
-      return { dir: localDir, ephemeral: false };
-    } catch {
-      // Fall back to OS temp dir if deployment filesystem is read-only
-    }
+  const localDir = path.resolve(process.cwd(), 'data');
+  if (!fs.existsSync(localDir)) {
+    fs.mkdirSync(localDir, { recursive: true });
   }
-
-  const tmpDir = path.join(os.tmpdir(), 'movet-data');
-  if (!fs.existsSync(tmpDir)) {
-    fs.mkdirSync(tmpDir, { recursive: true });
-  }
-  return { dir: tmpDir, ephemeral: true };
+  fs.accessSync(localDir, fs.constants.W_OK);
+  return localDir;
 }
 
-const { dir: dataDir, ephemeral: isEphemeralFs } = resolveWritableDataDir();
-const dbPath = path.join(dataDir, 'movet.db');
-const db = new DatabaseSync(dbPath);
-
-db.exec(`
-  PRAGMA journal_mode = ${isEphemeralFs ? 'DELETE' : 'WAL'};
-  PRAGMA foreign_keys = ON;
-
+const SQLITE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS systems (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     slug TEXT UNIQUE NOT NULL,
@@ -72,28 +73,6 @@ db.exec(`
     reference_asset TEXT NOT NULL,
     featured INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS inquiries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    reference_code TEXT UNIQUE NOT NULL,
-    customer_name TEXT NOT NULL,
-    customer_email TEXT NOT NULL,
-    customer_phone TEXT NOT NULL,
-    location TEXT NOT NULL,
-    property_type TEXT NOT NULL,
-    payment_plan TEXT NOT NULL DEFAULT 'Full Payment (100%)',
-    payment_method TEXT NOT NULL DEFAULT 'Bank Transfer',
-    payment_status TEXT NOT NULL DEFAULT 'Awaiting Payment',
-    amount_due_now REAL NOT NULL DEFAULT 0,
-    selected_systems_json TEXT NOT NULL,
-    estimated_total REAL NOT NULL,
-    requirement_notes TEXT NOT NULL,
-    reference_case_study TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'Pending',
-    admin_notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -124,6 +103,8 @@ db.exec(`
     location TEXT NOT NULL,
     salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
+    last_login_at TEXT,
+    session_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -133,22 +114,207 @@ db.exec(`
     items_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
-`);
 
-function ensureColumn(table: string, column: string, definition: string): void {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{
-    name: string;
-  }>;
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  CREATE TABLE IF NOT EXISTS inquiries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reference_code TEXT UNIQUE NOT NULL,
+    customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+    customer_name TEXT NOT NULL,
+    customer_email TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    location TEXT NOT NULL,
+    property_type TEXT NOT NULL,
+    payment_plan TEXT NOT NULL DEFAULT 'Full Payment (100%)',
+    payment_method TEXT NOT NULL DEFAULT 'Bank Transfer',
+    payment_status TEXT NOT NULL DEFAULT 'Awaiting Payment',
+    amount_due_now REAL NOT NULL DEFAULT 0,
+    selected_systems_json TEXT NOT NULL,
+    estimated_total REAL NOT NULL,
+    requirement_notes TEXT NOT NULL,
+    reference_case_study TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Pending',
+    admin_notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`;
+
+const POSTGRES_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS systems (
+    id SERIAL PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    price DOUBLE PRECISION NOT NULL,
+    capacity TEXT NOT NULL,
+    setup_time TEXT NOT NULL,
+    warranty TEXT NOT NULL,
+    ideal_use_case TEXT NOT NULL,
+    description TEXT NOT NULL,
+    features_json TEXT NOT NULL,
+    property_types_json TEXT NOT NULL,
+    goals_json TEXT NOT NULL,
+    budget_tier TEXT NOT NULL,
+    reference_asset TEXT NOT NULL,
+    featured INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
+  )`,
+  `CREATE TABLE IF NOT EXISTS payment_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    bank_name TEXT NOT NULL,
+    account_name TEXT NOT NULL,
+    account_number TEXT NOT NULL,
+    payment_link_url TEXT NOT NULL DEFAULT '',
+    mobilization_percent INTEGER NOT NULL DEFAULT 100,
+    payment_instructions TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_credentials (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    claimed_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
+  )`,
+  `CREATE TABLE IF NOT EXISTS customers (
+    id SERIAL PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    email TEXT UNIQUE NOT NULL,
+    phone TEXT NOT NULL,
+    location TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    last_login_at TEXT,
+    session_version INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
+  )`,
+  `CREATE TABLE IF NOT EXISTS customer_carts (
+    customer_id INTEGER PRIMARY KEY REFERENCES customers(id) ON DELETE CASCADE,
+    items_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
+  )`,
+  `CREATE TABLE IF NOT EXISTS inquiries (
+    id SERIAL PRIMARY KEY,
+    reference_code TEXT UNIQUE NOT NULL,
+    customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+    customer_name TEXT NOT NULL,
+    customer_email TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    location TEXT NOT NULL,
+    property_type TEXT NOT NULL,
+    payment_plan TEXT NOT NULL DEFAULT 'Full Payment (100%)',
+    payment_method TEXT NOT NULL DEFAULT 'Bank Transfer',
+    payment_status TEXT NOT NULL DEFAULT 'Awaiting Payment',
+    amount_due_now DOUBLE PRECISION NOT NULL DEFAULT 0,
+    selected_systems_json TEXT NOT NULL,
+    estimated_total DOUBLE PRECISION NOT NULL,
+    requirement_notes TEXT NOT NULL,
+    reference_case_study TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Pending',
+    admin_notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
+  )`,
+];
+
+function postgresStatement(statement: string, returnInsertedId = false): string {
+  const ignoredInsert = /^\s*INSERT\s+OR\s+IGNORE\s+INTO/i.test(statement);
+  let converted = statement
+    .replace(/INSERT\s+OR\s+IGNORE\s+INTO/i, 'INSERT INTO')
+    .replace(/datetime\('now'\)/gi, 'CURRENT_TIMESTAMP::text')
+    .replace(/datetime\((created_at)\)/gi, '$1')
+    .trim()
+    .replace(/;$/, '');
+
+  if (ignoredInsert && !/\bON\s+CONFLICT\b/i.test(converted)) {
+    converted += ' ON CONFLICT DO NOTHING';
   }
+
+  const insertedTable = /^\s*INSERT\s+INTO\s+([a-z_]+)/i.exec(converted)?.[1]?.toLowerCase();
+  if (
+    returnInsertedId &&
+    insertedTable &&
+    ['systems', 'inquiries', 'customers'].includes(insertedTable) &&
+    !/\bRETURNING\b/i.test(converted)
+  ) {
+    converted += ' RETURNING id';
+  }
+
+  let parameterIndex = 0;
+  return converted.replace(/\?/g, () => `$${++parameterIndex}`);
 }
 
-ensureColumn('inquiries', 'payment_plan', "TEXT NOT NULL DEFAULT 'Full Payment (100%)'");
-ensureColumn('inquiries', 'payment_method', "TEXT NOT NULL DEFAULT 'Bank Transfer'");
-ensureColumn('inquiries', 'payment_status', "TEXT NOT NULL DEFAULT 'Awaiting Payment'");
-ensureColumn('inquiries', 'amount_due_now', 'REAL NOT NULL DEFAULT 0');
-ensureColumn('inquiries', 'customer_id', 'INTEGER REFERENCES customers(id) ON DELETE SET NULL');
+const db = {
+  prepare(statement: string) {
+    return {
+      async get<T = unknown>(...params: QueryValue[]): Promise<T | undefined> {
+        if (postgresClient) {
+          const rows = await postgresClient.unsafe(postgresStatement(statement), params);
+          return rows[0] as T | undefined;
+        }
+        return sqliteDb!.prepare(statement).get(...params) as T | undefined;
+      },
+      async all<T = unknown>(...params: QueryValue[]): Promise<T[]> {
+        if (postgresClient) {
+          return (await postgresClient.unsafe(postgresStatement(statement), params)) as T[];
+        }
+        return sqliteDb!.prepare(statement).all(...params) as T[];
+      },
+      async run(...params: QueryValue[]): Promise<{ changes: number; lastInsertRowid: number }> {
+        if (postgresClient) {
+          const rows = await postgresClient.unsafe(postgresStatement(statement, true), params);
+          return {
+            changes: Number(rows.count ?? rows.length),
+            lastInsertRowid: Number(rows[0]?.id ?? 0),
+          };
+        }
+        const result = sqliteDb!.prepare(statement).run(...params);
+        return {
+          changes: Number(result.changes),
+          lastInsertRowid: Number(result.lastInsertRowid),
+        };
+      },
+    };
+  },
+};
+
+async function initializeDatabase(): Promise<void> {
+  if (postgresClient) {
+    for (const statement of POSTGRES_SCHEMA) {
+      await postgresClient.unsafe(statement);
+    }
+    await postgresClient.unsafe(
+      'ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_login_at TEXT'
+    );
+    await postgresClient.unsafe(
+      'ALTER TABLE customers ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0'
+    );
+    await postgresClient.unsafe(
+      'ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL'
+    );
+    return;
+  }
+
+  const dbPath = path.join(resolveWritableDataDir(), 'movet.db');
+  sqliteDb = new DatabaseSync(dbPath);
+  sqliteDb.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; ${SQLITE_SCHEMA}`);
+  ensureColumn('inquiries', 'payment_plan', "TEXT NOT NULL DEFAULT 'Full Payment (100%)'");
+  ensureColumn('inquiries', 'payment_method', "TEXT NOT NULL DEFAULT 'Bank Transfer'");
+  ensureColumn('inquiries', 'payment_status', "TEXT NOT NULL DEFAULT 'Awaiting Payment'");
+  ensureColumn('inquiries', 'amount_due_now', 'REAL NOT NULL DEFAULT 0');
+  ensureColumn('inquiries', 'customer_id', 'INTEGER REFERENCES customers(id) ON DELETE SET NULL');
+  ensureColumn('customers', 'last_login_at', 'TEXT');
+  ensureColumn('customers', 'session_version', 'INTEGER NOT NULL DEFAULT 0');
+}
+
+function ensureColumn(table: string, column: string, definition: string): void {
+  const cols = sqliteDb!.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{name: string}>;
+  if (!cols.some((c) => c.name === column)) {
+    sqliteDb!.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
 
 interface SystemRow {
   id: number;
@@ -195,15 +361,20 @@ interface InquiryRow {
   updated_at: string;
 }
 
-interface CustomerRow {
+interface CustomerProfileRow {
   id: number;
   full_name: string;
   email: string;
   phone: string;
   location: string;
+  created_at: string;
+}
+
+interface CustomerRow extends CustomerProfileRow {
   salt: string;
   password_hash: string;
-  created_at: string;
+  last_login_at: string | null;
+  session_version: number;
 }
 
 interface PaymentSettingsRow {
@@ -630,7 +801,7 @@ const seedSystems: Array<Omit<SystemProduct, 'id' | 'createdAt' | 'updatedAt'>> 
 const FULL_PAYMENT_DEFAULT_INSTRUCTIONS =
   'Movet Technologies Limited operates 100% Full Payment upfront prior to hardware dispatch and installation scheduling. Include your Inquiry Reference Code as transfer narration.';
 
-function seedSystemsAndSettings(): void {
+async function seedSystemsAndSettings(): Promise<void> {
   const insertStmt = db.prepare(`
     INSERT OR IGNORE INTO systems (
       slug, name, category, price, capacity, setup_time, warranty,
@@ -640,7 +811,7 @@ function seedSystemsAndSettings(): void {
   `);
 
   for (const item of seedSystems) {
-    insertStmt.run(
+    await insertStmt.run(
       item.slug,
       item.name,
       item.category,
@@ -661,14 +832,14 @@ function seedSystemsAndSettings(): void {
   }
 
   // Ensure existing essential-backup-3kva uses the clear lithium setup photo
-  db.prepare(
+  await db.prepare(
     `UPDATE systems SET reference_asset = ? WHERE slug = 'essential-backup-3kva' AND reference_asset LIKE '%.PDF'`
   ).run('/src/assets/images/solar_lithium_battery_setup_1796510644633.jpg');
 
   // Migrate any legacy USD seeded prices (< 50,000) to Naira
-  const legacyCheck = db
+  const legacyCheck = await db
     .prepare('SELECT id, slug FROM systems WHERE price < 50000')
-    .all() as unknown as Array<{ id: number; slug: string }>;
+    .all<{ id: number; slug: string }>();
   if (legacyCheck.length > 0) {
     const updateStmt = db.prepare(
       "UPDATE systems SET price = ?, updated_at = datetime('now') WHERE id = ?"
@@ -676,30 +847,33 @@ function seedSystemsAndSettings(): void {
     for (const row of legacyCheck) {
       const match = seedSystems.find((s) => s.slug === row.slug);
       if (match) {
-        updateStmt.run(match.price, row.id);
+        await updateStmt.run(match.price, row.id);
       }
     }
   }
 
   // Normalize any leftover partial payment rows to Full Payment only
-  db.exec(`
-    UPDATE inquiries SET payment_plan = 'Full Payment (100%)', amount_due_now = estimated_total
-    WHERE payment_plan LIKE '%Milestone%' OR payment_plan LIKE '%Deposit%';
-    UPDATE inquiries SET payment_status = 'Awaiting Payment'
-    WHERE payment_status = 'Deposit Paid';
-  `);
+  await db
+    .prepare(
+      "UPDATE inquiries SET payment_plan = 'Full Payment (100%)', amount_due_now = estimated_total WHERE payment_plan LIKE '%Milestone%' OR payment_plan LIKE '%Deposit%'"
+    )
+    .run();
+  await db
+    .prepare("UPDATE inquiries SET payment_status = 'Awaiting Payment' WHERE payment_status = 'Deposit Paid'")
+    .run();
 
-  const psRow = db
+  const psRow = await db
     .prepare('SELECT id, payment_instructions FROM payment_settings WHERE id = 1')
-    .get() as { id: number; payment_instructions: string } | undefined;
+    .get<{ id: number; payment_instructions: string }>();
 
   if (!psRow) {
-    db.prepare(
+    await db.prepare(
       `
       INSERT INTO payment_settings (
         id, bank_name, account_name, account_number,
         payment_link_url, mobilization_percent, payment_instructions
       ) VALUES (1, ?, ?, ?, ?, 100, ?)
+      ON CONFLICT(id) DO NOTHING
     `
     ).run(
       'Configure in Admin -> Payment Setup',
@@ -712,20 +886,24 @@ function seedSystemsAndSettings(): void {
     psRow.payment_instructions.includes('70%') ||
     psRow.payment_instructions.toLowerCase().includes('mobilization')
   ) {
-    db.prepare(
+    await db.prepare(
       "UPDATE payment_settings SET mobilization_percent = 100, payment_instructions = ?, updated_at = datetime('now') WHERE id = 1"
     ).run(FULL_PAYMENT_DEFAULT_INSTRUCTIONS);
   }
 }
 
-seedSystemsAndSettings();
+await initializeDatabase();
+await seedSystemsAndSettings();
 
-export function getPaymentSettings(): PaymentSettings {
-  const row = db
+export async function getPaymentSettings(): Promise<PaymentSettings> {
+  const row = await db
     .prepare(
       'SELECT bank_name, account_name, account_number, payment_link_url, payment_instructions, updated_at FROM payment_settings WHERE id = 1'
     )
-    .get() as unknown as PaymentSettingsRow;
+    .get<PaymentSettingsRow>();
+  if (!row) {
+    throw new Error('Payment settings are not initialized.');
+  }
   return {
     bankName: row.bank_name,
     accountName: row.account_name,
@@ -736,10 +914,10 @@ export function getPaymentSettings(): PaymentSettings {
   };
 }
 
-export function updatePaymentSettings(
+export async function updatePaymentSettings(
   input: Omit<PaymentSettings, 'updatedAt'>
-): PaymentSettings {
-  db.prepare(
+): Promise<PaymentSettings> {
+  await db.prepare(
     `
     UPDATE payment_settings
     SET bank_name = ?,
@@ -761,16 +939,16 @@ export function updatePaymentSettings(
   return getPaymentSettings();
 }
 
-export function listSystems(includeInactive = false): SystemProduct[] {
+export async function listSystems(includeInactive = false): Promise<SystemProduct[]> {
   const query = includeInactive
     ? 'SELECT * FROM systems ORDER BY featured DESC, price ASC'
     : 'SELECT * FROM systems WHERE active = 1 ORDER BY featured DESC, price ASC';
-  const rows = db.prepare(query).all() as unknown as SystemRow[];
+  const rows = await db.prepare(query).all<SystemRow>();
   return rows.map(mapSystemRow);
 }
 
-export function getSystemById(id: number): SystemProduct | null {
-  const row = db.prepare('SELECT * FROM systems WHERE id = ?').get(id) as SystemRow | undefined;
+export async function getSystemById(id: number): Promise<SystemProduct | null> {
+  const row = await db.prepare('SELECT * FROM systems WHERE id = ?').get<SystemRow>(id);
   return row ? mapSystemRow(row) : null;
 }
 
@@ -793,7 +971,7 @@ export interface UpsertSystemInput {
   active: boolean;
 }
 
-export function createSystem(input: UpsertSystemInput): SystemProduct {
+export async function createSystem(input: UpsertSystemInput): Promise<SystemProduct> {
   const baseSlug =
     input.slug && input.slug.trim().length > 0
       ? input.slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-')
@@ -805,7 +983,7 @@ export function createSystem(input: UpsertSystemInput): SystemProduct {
         '-' +
         Date.now().toString(36).slice(-4);
 
-  const info = db
+  const info = await db
     .prepare(
       `
       INSERT INTO systems (
@@ -834,20 +1012,23 @@ export function createSystem(input: UpsertSystemInput): SystemProduct {
       input.active ? 1 : 0
     );
 
-  const created = getSystemById(Number(info.lastInsertRowid));
+  const created = await getSystemById(Number(info.lastInsertRowid));
   if (!created) {
     throw new Error('Failed to load created system');
   }
   return created;
 }
 
-export function updateSystem(id: number, input: UpsertSystemInput): SystemProduct | null {
-  const existing = getSystemById(id);
+export async function updateSystem(
+  id: number,
+  input: UpsertSystemInput
+): Promise<SystemProduct | null> {
+  const existing = await getSystemById(id);
   if (!existing) {
     return null;
   }
 
-  db.prepare(
+  await db.prepare(
     `
     UPDATE systems
     SET name = ?,
@@ -890,8 +1071,8 @@ export function updateSystem(id: number, input: UpsertSystemInput): SystemProduc
   return getSystemById(id);
 }
 
-export function deleteSystem(id: number): boolean {
-  const result = db.prepare('DELETE FROM systems WHERE id = ?').run(id);
+export async function deleteSystem(id: number): Promise<boolean> {
+  const result = await db.prepare('DELETE FROM systems WHERE id = ?').run(id);
   return Number(result.changes) > 0;
 }
 
@@ -909,13 +1090,13 @@ export interface CreateInquiryInput {
   referenceCaseStudy?: string;
 }
 
-export function createInquiry(input: CreateInquiryInput): CustomerInquiry {
+export async function createInquiry(input: CreateInquiryInput): Promise<CustomerInquiry> {
   const verifiedItems: SelectedSystemItem[] = [];
   let authoritativeTotal = 0;
 
   for (const item of input.selectedSystems) {
     const qty = Math.max(1, Math.min(50, Math.floor(Number(item.quantity) || 1)));
-    const dbSys = getSystemById(Number(item.systemId));
+    const dbSys = await getSystemById(Number(item.systemId));
     if (dbSys) {
       verifiedItems.push({
         systemId: dbSys.id,
@@ -933,7 +1114,7 @@ export function createInquiry(input: CreateInquiryInput): CustomerInquiry {
 
   const refCode = `MOV-${Date.now().toString(36).toUpperCase().slice(-6)}`;
 
-  const info = db
+  const info = await db
     .prepare(
       `
       INSERT INTO inquiries (
@@ -962,43 +1143,46 @@ export function createInquiry(input: CreateInquiryInput): CustomerInquiry {
     );
 
   if (input.customerId) {
-    db.prepare(
+    await db.prepare(
       "INSERT INTO customer_carts (customer_id, items_json, updated_at) VALUES (?, '[]', datetime('now')) ON CONFLICT(customer_id) DO UPDATE SET items_json = '[]', updated_at = datetime('now')"
     ).run(input.customerId);
   }
 
-  const row = db
+  const row = await db
     .prepare('SELECT * FROM inquiries WHERE id = ?')
-    .get(Number(info.lastInsertRowid)) as unknown as InquiryRow;
+    .get<InquiryRow>(Number(info.lastInsertRowid));
+  if (!row) {
+    throw new Error('Failed to load created inquiry.');
+  }
   return mapInquiryRow(row);
 }
 
-export function listInquiries(): CustomerInquiry[] {
-  const rows = db
+export async function listInquiries(): Promise<CustomerInquiry[]> {
+  const rows = await db
     .prepare('SELECT * FROM inquiries ORDER BY datetime(created_at) DESC, id DESC')
-    .all() as unknown as InquiryRow[];
+    .all<InquiryRow>();
   return rows.map(mapInquiryRow);
 }
 
-export function listCustomerInquiries(customerId: number): CustomerInquiry[] {
-  const rows = db
+export async function listCustomerInquiries(customerId: number): Promise<CustomerInquiry[]> {
+  const rows = await db
     .prepare(
       'SELECT * FROM inquiries WHERE customer_id = ? ORDER BY datetime(created_at) DESC, id DESC'
     )
-    .all(customerId) as unknown as InquiryRow[];
+    .all<InquiryRow>(customerId);
   return rows.map(mapInquiryRow);
 }
 
-export function claimGuestOrderForCustomer(
+export async function claimGuestOrderForCustomer(
   customerId: number,
   customerEmail: string,
   referenceCode: string
-): CustomerInquiry | null {
+): Promise<CustomerInquiry | null> {
   const normalizedCode = referenceCode.trim().toUpperCase();
   const normalizedEmail = customerEmail.trim().toLowerCase();
-  const existing = db
+  const existing = await db
     .prepare('SELECT * FROM inquiries WHERE UPPER(reference_code) = ?')
-    .get(normalizedCode) as InquiryRow | undefined;
+    .get<InquiryRow>(normalizedCode);
 
   if (!existing) return null;
   if (existing.customer_id !== null) {
@@ -1008,25 +1192,26 @@ export function claimGuestOrderForCustomer(
     return null;
   }
 
-  db.prepare(
+  await db.prepare(
     "UPDATE inquiries SET customer_id = ?, updated_at = datetime('now') WHERE id = ?"
   ).run(customerId, existing.id);
 
-  const updated = db
+  const updated = await db
     .prepare('SELECT * FROM inquiries WHERE id = ?')
-    .get(existing.id) as unknown as InquiryRow;
+    .get<InquiryRow>(existing.id);
+  if (!updated) {
+    throw new Error('Failed to load claimed inquiry.');
+  }
   return mapInquiryRow(updated);
 }
 
-export function updateInquiryStatus(
+export async function updateInquiryStatus(
   id: number,
   status: InquiryStatus,
   paymentStatus?: PaymentStatus,
   adminNotes?: string
-): CustomerInquiry | null {
-  const existing = db.prepare('SELECT * FROM inquiries WHERE id = ?').get(id) as
-    | InquiryRow
-    | undefined;
+): Promise<CustomerInquiry | null> {
+  const existing = await db.prepare('SELECT * FROM inquiries WHERE id = ?').get<InquiryRow>(id);
   if (!existing) {
     return null;
   }
@@ -1034,7 +1219,7 @@ export function updateInquiryStatus(
   const nextNotes = adminNotes !== undefined ? adminNotes.trim() : existing.admin_notes;
   const nextPayStatus = paymentStatus ?? (existing.payment_status as PaymentStatus);
 
-  db.prepare(
+  await db.prepare(
     `
     UPDATE inquiries
     SET status = ?,
@@ -1045,32 +1230,39 @@ export function updateInquiryStatus(
   `
   ).run(status, nextPayStatus, nextNotes, id);
 
-  const updated = db
+  const updated = await db
     .prepare('SELECT * FROM inquiries WHERE id = ?')
-    .get(id) as unknown as InquiryRow;
+    .get<InquiryRow>(id);
+  if (!updated) {
+    throw new Error('Failed to load updated inquiry.');
+  }
   return mapInquiryRow(updated);
 }
 
-export function getStoredAdminCredential(): { salt: string; passwordHash: string } | null {
-  const row = db
+export async function getStoredAdminCredential(): Promise<{
+  salt: string;
+  passwordHash: string;
+} | null> {
+  const row = await db
     .prepare('SELECT salt, password_hash FROM admin_credentials WHERE id = 1')
-    .get() as { salt: string; password_hash: string } | undefined;
+    .get<{ salt: string; password_hash: string }>();
   if (!row) return null;
   return { salt: row.salt, passwordHash: row.password_hash };
 }
 
-export function claimAdminCredential(salt: string, passwordHash: string): boolean {
-  const existing = getStoredAdminCredential();
-  if (existing) {
-    return false;
-  }
-  db.prepare(
-    'INSERT INTO admin_credentials (id, salt, password_hash) VALUES (1, ?, ?)'
-  ).run(salt, passwordHash);
-  return true;
+export async function claimAdminCredential(
+  salt: string,
+  passwordHash: string
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      'INSERT INTO admin_credentials (id, salt, password_hash) VALUES (1, ?, ?) ON CONFLICT(id) DO NOTHING'
+    )
+    .run(salt, passwordHash);
+  return result.changes > 0;
 }
 
-function mapCustomerProfile(row: CustomerRow): CustomerProfile {
+function mapCustomerProfile(row: CustomerProfileRow): CustomerProfile {
   return {
     id: row.id,
     fullName: row.full_name,
@@ -1081,20 +1273,21 @@ function mapCustomerProfile(row: CustomerRow): CustomerProfile {
   };
 }
 
-export function createCustomerAccount(input: {
+export async function createCustomerAccount(input: {
   fullName: string;
   email: string;
   phone: string;
   location: string;
   salt: string;
   passwordHash: string;
-}): CustomerProfile {
+}): Promise<CustomerProfile> {
   const normalizedEmail = input.email.trim().toLowerCase();
-  const info = db
+  const info = await db
     .prepare(
       `
       INSERT INTO customers (full_name, email, phone, location, salt, password_hash)
       VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(email) DO NOTHING
     `
     )
     .run(
@@ -1106,46 +1299,110 @@ export function createCustomerAccount(input: {
       input.passwordHash
     );
 
+  if (info.changes === 0) {
+    throw new CustomerAccountExistsError();
+  }
+
   const createdId = Number(info.lastInsertRowid);
-  db.prepare(
+  await db.prepare(
     "INSERT OR IGNORE INTO customer_carts (customer_id, items_json) VALUES (?, '[]')"
   ).run(createdId);
 
-  const profile = getCustomerById(createdId);
+  const profile = await getCustomerById(createdId);
   if (!profile) {
     throw new Error('Failed to load created customer account');
   }
   return profile;
 }
 
-export function getCustomerAuthByEmail(
+export class CustomerAccountExistsError extends Error {
+  constructor() {
+    super('A customer account with this email already exists.');
+    this.name = 'CustomerAccountExistsError';
+  }
+}
+
+export async function getCustomerAuthByEmail(
   email: string
-): { profile: CustomerProfile; salt: string; passwordHash: string } | null {
-  const row = db
+): Promise<{
+  profile: CustomerProfile;
+  salt: string;
+  passwordHash: string;
+  sessionVersion: number;
+} | null> {
+  const row = await db
     .prepare('SELECT * FROM customers WHERE email = ?')
-    .get(email.trim().toLowerCase()) as CustomerRow | undefined;
+    .get<CustomerRow>(email.trim().toLowerCase());
   if (!row) return null;
   return {
     profile: mapCustomerProfile(row),
     salt: row.salt,
     passwordHash: row.password_hash,
+    sessionVersion: row.session_version,
   };
 }
 
-export function getCustomerById(id: number): CustomerProfile | null {
-  const row = db.prepare('SELECT * FROM customers WHERE id = ?').get(id) as
-    | CustomerRow
-    | undefined;
+export async function getCustomerAuthById(
+  id: number
+): Promise<{
+  profile: CustomerProfile;
+  salt: string;
+  passwordHash: string;
+  sessionVersion: number;
+} | null> {
+  const row = await db.prepare('SELECT * FROM customers WHERE id = ?').get<CustomerRow>(id);
+  if (!row) return null;
+  return {
+    profile: mapCustomerProfile(row),
+    salt: row.salt,
+    passwordHash: row.password_hash,
+    sessionVersion: row.session_version,
+  };
+}
+
+export async function getCustomerById(id: number): Promise<CustomerProfile | null> {
+  const row = await db.prepare('SELECT * FROM customers WHERE id = ?').get<CustomerRow>(id);
   return row ? mapCustomerProfile(row) : null;
 }
 
-export function updateCustomerProfile(
+export async function listAdminCustomerAccounts(): Promise<AdminCustomerAccount[]> {
+  const rows = await db
+    .prepare(
+      'SELECT id, full_name, email, phone, location, created_at, last_login_at FROM customers ORDER BY created_at DESC, id DESC'
+    )
+    .all<CustomerProfileRow & { last_login_at: string | null }>();
+  return rows.map((row) => ({
+    ...mapCustomerProfile(row),
+    lastLoginAt: row.last_login_at,
+  }));
+}
+
+export async function recordCustomerLogin(id: number): Promise<void> {
+  await db
+    .prepare("UPDATE customers SET last_login_at = datetime('now') WHERE id = ?")
+    .run(id);
+}
+
+export async function resetCustomerPassword(
+  id: number,
+  salt: string,
+  passwordHash: string
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      "UPDATE customers SET salt = ?, password_hash = ?, session_version = session_version + 1, updated_at = datetime('now') WHERE id = ?"
+    )
+    .run(salt, passwordHash, id);
+  return result.changes > 0;
+}
+
+export async function updateCustomerProfile(
   id: number,
   input: { fullName: string; phone: string; location: string }
-): CustomerProfile | null {
-  const existing = getCustomerById(id);
+): Promise<CustomerProfile | null> {
+  const existing = await getCustomerById(id);
   if (!existing) return null;
-  db.prepare(
+  await db.prepare(
     `
     UPDATE customers
     SET full_name = ?,
@@ -1158,15 +1415,15 @@ export function updateCustomerProfile(
   return getCustomerById(id);
 }
 
-export function getCustomerCart(customerId: number): SelectedSystemItem[] {
-  const row = db
+export async function getCustomerCart(customerId: number): Promise<SelectedSystemItem[]> {
+  const row = await db
     .prepare('SELECT items_json FROM customer_carts WHERE customer_id = ?')
-    .get(customerId) as { items_json: string } | undefined;
+    .get<{ items_json: string }>(customerId);
   if (!row) return [];
   const rawItems = safeJsonParse<SelectedSystemItem[]>(row.items_json, []);
   const refreshed: SelectedSystemItem[] = [];
   for (const item of rawItems) {
-    const dbSys = getSystemById(Number(item.systemId));
+    const dbSys = await getSystemById(Number(item.systemId));
     if (dbSys && dbSys.active) {
       refreshed.push({
         systemId: dbSys.id,
@@ -1180,14 +1437,14 @@ export function getCustomerCart(customerId: number): SelectedSystemItem[] {
   return refreshed;
 }
 
-export function saveCustomerCart(
+export async function saveCustomerCart(
   customerId: number,
   items: SelectedSystemItem[]
-): SelectedSystemItem[] {
+): Promise<SelectedSystemItem[]> {
   const sanitized: SelectedSystemItem[] = [];
   for (const item of items) {
     const qty = Math.max(1, Math.min(50, Math.floor(Number(item.quantity) || 1)));
-    const dbSys = getSystemById(Number(item.systemId));
+    const dbSys = await getSystemById(Number(item.systemId));
     if (dbSys && dbSys.active) {
       sanitized.push({
         systemId: dbSys.id,
@@ -1199,7 +1456,7 @@ export function saveCustomerCart(
     }
   }
 
-  db.prepare(
+  await db.prepare(
     `
     INSERT INTO customer_carts (customer_id, items_json, updated_at)
     VALUES (?, ?, datetime('now'))

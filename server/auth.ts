@@ -2,18 +2,25 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import {
   claimAdminCredential,
-  getCustomerById,
+  getCustomerAuthById,
   getStoredAdminCredential,
 } from './db.ts';
 import type { CustomerProfile } from '../src/types.ts';
 
+const configuredTokenSecret = (process.env.ADMIN_SESSION_SECRET || '').trim();
+const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+
+if (isVercel && configuredTokenSecret.length < 32) {
+  throw new Error('ADMIN_SESSION_SECRET must be configured with at least 32 characters on Vercel.');
+}
+
 const TOKEN_SECRET =
-  process.env.ADMIN_SESSION_SECRET && process.env.ADMIN_SESSION_SECRET.length >= 16
-    ? process.env.ADMIN_SESSION_SECRET
+  configuredTokenSecret.length >= 32
+    ? configuredTokenSecret
     : crypto.randomBytes(32).toString('hex');
 
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 8; // 8 hours
-const CUSTOMER_TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const TOKEN_TTL_MS = 1000 * 60 * 60 * 8;
+const CUSTOMER_TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 
 export interface AuthenticatedCustomerRequest extends Request {
   customer?: CustomerProfile;
@@ -82,16 +89,19 @@ function verifySignedPayload(token: string): Record<string, unknown> | null {
   }
 }
 
-export function getAdminAuthStatus(): { envConfigured: boolean; claimed: boolean } {
+export async function getAdminAuthStatus(): Promise<{
+  envConfigured: boolean;
+  claimed: boolean;
+}> {
   const envPass = (process.env.ADMIN_PASSCODE || '').trim();
-  const stored = getStoredAdminCredential();
+  const stored = await getStoredAdminCredential();
   return {
     envConfigured: envPass.length > 0,
     claimed: stored !== null,
   };
 }
 
-export function claimFirstRunPasscode(passcode: string): boolean {
+export async function claimFirstRunPasscode(passcode: string): Promise<boolean> {
   const envPass = (process.env.ADMIN_PASSCODE || '').trim();
   if (envPass.length > 0) {
     return false;
@@ -100,7 +110,7 @@ export function claimFirstRunPasscode(passcode: string): boolean {
   return claimAdminCredential(salt, hash);
 }
 
-export function verifyAdminPasscode(passcode: string): boolean {
+export async function verifyAdminPasscode(passcode: string): Promise<boolean> {
   const envPass = (process.env.ADMIN_PASSCODE || '').trim();
   if (envPass.length > 0) {
     const a = crypto.createHash('sha256').update(passcode).digest();
@@ -108,7 +118,7 @@ export function verifyAdminPasscode(passcode: string): boolean {
     return crypto.timingSafeEqual(a, b);
   }
 
-  const stored = getStoredAdminCredential();
+  const stored = await getStoredAdminCredential();
   if (!stored) {
     return false;
   }
@@ -142,43 +152,57 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
   next();
 }
 
-export function issueCustomerToken(customer: CustomerProfile): {
-  token: string;
-  expiresAt: number;
-} {
+export function issueCustomerToken(
+  customer: CustomerProfile,
+  sessionVersion = 0
+): { token: string; expiresAt: number } {
   const expiresAt = Date.now() + CUSTOMER_TOKEN_TTL_MS;
   return {
     token: signPayload({
       role: 'customer',
       sub: customer.id,
-      email: customer.email,
+      ver: sessionVersion,
       exp: expiresAt,
     }),
     expiresAt,
   };
 }
 
-export function extractOptionalCustomer(req: Request): CustomerProfile | null {
+export async function extractOptionalCustomer(req: Request): Promise<CustomerProfile | null> {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   const parsed = verifySignedPayload(token);
-  if (!parsed || parsed.role !== 'customer' || typeof parsed.sub !== 'number') {
+  if (
+    !parsed ||
+    parsed.role !== 'customer' ||
+    typeof parsed.sub !== 'number' ||
+    typeof parsed.ver !== 'number'
+  ) {
     return null;
   }
-  return getCustomerById(parsed.sub);
+  const record = await getCustomerAuthById(parsed.sub);
+  if (!record || record.sessionVersion !== parsed.ver) {
+    return null;
+  }
+  return record.profile;
 }
 
-export function requireCustomerAuth(
+export async function requireCustomerAuth(
   req: AuthenticatedCustomerRequest,
   res: Response,
   next: NextFunction
-): void {
-  const customer = extractOptionalCustomer(req);
-  if (!customer) {
-    res.status(401).json({ error: 'Customer sign-in required.' });
-    return;
+): Promise<void> {
+  try {
+    const customer = await extractOptionalCustomer(req);
+    if (!customer) {
+      res.status(401).json({ error: 'Customer sign-in required.' });
+      return;
+    }
+    req.customer = customer;
+    next();
+  } catch (error) {
+    console.error('Failed to validate customer session:', error);
+    res.status(500).json({ error: 'Unable to verify customer session.' });
   }
-  req.customer = customer;
-  next();
 }

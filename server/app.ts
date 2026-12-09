@@ -1,4 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import express from 'express';
+import type { Request, Response } from 'express';
 import type {
   BudgetTier,
   InquiryStatus,
@@ -20,6 +22,7 @@ import {
   type AuthenticatedCustomerRequest,
 } from './auth.ts';
 import {
+  CustomerAccountExistsError,
   claimGuestOrderForCustomer,
   createCustomerAccount,
   createInquiry,
@@ -28,10 +31,13 @@ import {
   getCustomerAuthByEmail,
   getCustomerCart,
   getPaymentSettings,
+  listAdminCustomerAccounts,
   listCustomerInquiries,
   listInquiries,
   listSystems,
+  recordCustomerLogin,
   saveCustomerCart,
+  resetCustomerPassword,
   updateCustomerProfile,
   updateInquiryStatus,
   updatePaymentSettings,
@@ -70,6 +76,21 @@ function isValidHttpUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+function asyncRoute<T extends Request = Request>(
+  handler: (req: T, res: Response) => Promise<void>
+): express.RequestHandler {
+  return (req, res) => {
+    void Promise.resolve()
+      .then(() => handler(req as T, res))
+      .catch((error: unknown) => {
+        console.error('Unhandled API route error:', error);
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'An unexpected server error occurred.' });
+        }
+      });
+  };
 }
 
 function validateSystemPayload(body: Record<string, unknown>) {
@@ -146,9 +167,9 @@ export function createApiApp(): express.Express {
     res.json({ items: PORTFOLIO_CASE_STUDIES });
   });
 
-  app.get('/api/systems', (_req, res) => {
+  app.get('/api/systems', async (_req, res) => {
     try {
-      const systems = listSystems(false);
+      const systems = await listSystems(false);
       res.json({ systems });
     } catch (err) {
       console.error('Failed to list systems:', err);
@@ -156,16 +177,16 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.get('/api/payment-settings', (_req, res) => {
+  app.get('/api/payment-settings', async (_req, res) => {
     try {
-      res.json({ settings: getPaymentSettings() });
+      res.json({ settings: await getPaymentSettings() });
     } catch (err) {
       console.error('Failed to load payment settings:', err);
       res.status(500).json({ error: 'Unable to load payment settings.' });
     }
   });
 
-  app.post('/api/inquiries', (req, res) => {
+  app.post('/api/inquiries', async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const customerName =
@@ -219,8 +240,8 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const authCustomer = extractOptionalCustomer(req);
-      const inquiry = createInquiry({
+      const authCustomer = await extractOptionalCustomer(req);
+      const inquiry = await createInquiry({
         customerId: authCustomer?.id ?? null,
         customerName,
         customerEmail,
@@ -234,7 +255,7 @@ export function createApiApp(): express.Express {
         referenceCaseStudy,
       });
 
-      res.status(201).json({ inquiry, paymentSettings: getPaymentSettings() });
+      res.status(201).json({ inquiry, paymentSettings: await getPaymentSettings() });
     } catch (err) {
       console.error('Failed to create inquiry:', err);
       res.status(500).json({ error: 'Could not save your request. Please try again.' });
@@ -242,7 +263,7 @@ export function createApiApp(): express.Express {
   });
 
   // Customer Portal Auth & Account Routes (strictly isolated from Admin auth)
-  app.post('/api/customer/register', (req, res) => {
+  app.post('/api/customer/register', async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
@@ -273,13 +294,13 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      if (getCustomerAuthByEmail(email)) {
+      if (await getCustomerAuthByEmail(email)) {
         res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
         return;
       }
 
       const { salt, hash } = createPasswordRecord(password);
-      const profile = createCustomerAccount({
+      const profile = await createCustomerAccount({
         fullName,
         email,
         phone,
@@ -288,7 +309,9 @@ export function createApiApp(): express.Express {
         passwordHash: hash,
       });
 
-      const cart = initialCart.length > 0 ? saveCustomerCart(profile.id, initialCart) : [];
+      await recordCustomerLogin(profile.id);
+      const cart =
+        initialCart.length > 0 ? await saveCustomerCart(profile.id, initialCart) : [];
       const session = issueCustomerToken(profile);
       res.status(201).json({
         token: session.token,
@@ -297,12 +320,16 @@ export function createApiApp(): express.Express {
         cart,
       });
     } catch (err) {
+      if (err instanceof CustomerAccountExistsError) {
+        res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+        return;
+      }
       console.error('Customer registration error:', err);
       res.status(500).json({ error: 'Could not create customer account.' });
     }
   });
 
-  app.post('/api/customer/login', (req, res) => {
+  app.post('/api/customer/login', async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
@@ -313,7 +340,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const authRecord = getCustomerAuthByEmail(email);
+      const authRecord = await getCustomerAuthByEmail(email);
       if (
         !authRecord ||
         !verifyPasswordRecord(password, authRecord.salt, authRecord.passwordHash)
@@ -322,8 +349,9 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const session = issueCustomerToken(authRecord.profile);
-      const cart = getCustomerCart(authRecord.profile.id);
+      await recordCustomerLogin(authRecord.profile.id);
+      const session = issueCustomerToken(authRecord.profile, authRecord.sessionVersion);
+      const cart = await getCustomerCart(authRecord.profile.id);
       res.json({
         token: session.token,
         expiresAt: session.expiresAt,
@@ -336,20 +364,24 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.get('/api/customer/me', requireCustomerAuth, (req: AuthenticatedCustomerRequest, res) => {
-    const customer = req.customer!;
-    res.json({
-      customer,
-      cart: getCustomerCart(customer.id),
-      orders: listCustomerInquiries(customer.id),
-      paymentSettings: getPaymentSettings(),
-    });
-  });
+  app.get(
+    '/api/customer/me',
+    requireCustomerAuth,
+    asyncRoute<AuthenticatedCustomerRequest>(async (req, res) => {
+      const customer = req.customer!;
+      const [cart, orders, paymentSettings] = await Promise.all([
+        getCustomerCart(customer.id),
+        listCustomerInquiries(customer.id),
+        getPaymentSettings(),
+      ]);
+      res.json({ customer, cart, orders, paymentSettings });
+    })
+  );
 
   app.patch(
     '/api/customer/profile',
     requireCustomerAuth,
-    (req: AuthenticatedCustomerRequest, res) => {
+    asyncRoute<AuthenticatedCustomerRequest>(async (req, res) => {
       const customer = req.customer!;
       const body = (req.body || {}) as Record<string, unknown>;
       const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
@@ -361,39 +393,40 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const updated = updateCustomerProfile(customer.id, { fullName, phone, location });
+      const updated = await updateCustomerProfile(customer.id, { fullName, phone, location });
       res.json({ customer: updated });
-    }
+    })
   );
 
   app.put(
     '/api/customer/cart',
     requireCustomerAuth,
-    (req: AuthenticatedCustomerRequest, res) => {
+    asyncRoute<AuthenticatedCustomerRequest>(async (req, res) => {
       const customer = req.customer!;
       const body = (req.body || {}) as Record<string, unknown>;
       const items = Array.isArray(body.items) ? body.items : [];
-      const saved = saveCustomerCart(customer.id, items);
+      const saved = await saveCustomerCart(customer.id, items);
       res.json({ cart: saved });
-    }
+    })
   );
 
   app.get(
     '/api/customer/orders',
     requireCustomerAuth,
-    (req: AuthenticatedCustomerRequest, res) => {
+    asyncRoute<AuthenticatedCustomerRequest>(async (req, res) => {
       const customer = req.customer!;
-      res.json({
-        orders: listCustomerInquiries(customer.id),
-        paymentSettings: getPaymentSettings(),
-      });
-    }
+      const [orders, paymentSettings] = await Promise.all([
+        listCustomerInquiries(customer.id),
+        getPaymentSettings(),
+      ]);
+      res.json({ orders, paymentSettings });
+    })
   );
 
   app.post(
     '/api/customer/claim-order',
     requireCustomerAuth,
-    (req: AuthenticatedCustomerRequest, res) => {
+    asyncRoute<AuthenticatedCustomerRequest>(async (req, res) => {
       const customer = req.customer!;
       const body = (req.body || {}) as Record<string, unknown>;
       const referenceCode =
@@ -404,7 +437,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const claimed = claimGuestOrderForCustomer(
+      const claimed = await claimGuestOrderForCustomer(
         customer.id,
         customer.email,
         referenceCode
@@ -418,75 +451,112 @@ export function createApiApp(): express.Express {
       }
 
       res.json({ order: claimed });
-    }
+    })
   );
 
-  app.get('/api/admin/auth-status', (_req, res) => {
-    res.json(getAdminAuthStatus());
-  });
+  app.get(
+    '/api/admin/auth-status',
+    asyncRoute(async (_req, res) => {
+      res.json(await getAdminAuthStatus());
+    })
+  );
 
-  app.post('/api/admin/claim', (req, res) => {
-    const body = (req.body || {}) as Record<string, unknown>;
-    const passcode = typeof body.passcode === 'string' ? body.passcode : '';
-    if (passcode.trim().length < 6) {
-      res.status(400).json({ error: 'Passcode must be at least 6 characters long.' });
-      return;
-    }
+  app.post(
+    '/api/admin/claim',
+    asyncRoute(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const passcode = typeof body.passcode === 'string' ? body.passcode : '';
+      if (passcode.trim().length < 6) {
+        res.status(400).json({ error: 'Passcode must be at least 6 characters long.' });
+        return;
+      }
 
-    const status = getAdminAuthStatus();
-    if (status.envConfigured || status.claimed) {
-      res.status(409).json({
-        error: 'Admin passcode is already configured. Please sign in with your passcode.',
-      });
-      return;
-    }
+      const status = await getAdminAuthStatus();
+      if (status.envConfigured || status.claimed) {
+        res.status(409).json({
+          error: 'Admin passcode is already configured. Please sign in with your passcode.',
+        });
+        return;
+      }
 
-    const ok = claimFirstRunPasscode(passcode);
-    if (!ok) {
-      res.status(409).json({ error: 'Admin passcode could not be claimed.' });
-      return;
-    }
+      const ok = await claimFirstRunPasscode(passcode);
+      if (!ok) {
+        res.status(409).json({ error: 'Admin passcode could not be claimed.' });
+        return;
+      }
 
-    const session = issueAdminToken();
-    res.status(201).json(session);
-  });
+      res.status(201).json(issueAdminToken());
+    })
+  );
 
-  app.post('/api/admin/login', (req, res) => {
-    const body = (req.body || {}) as Record<string, unknown>;
-    const passcode = typeof body.passcode === 'string' ? body.passcode : '';
-    if (!passcode) {
-      res.status(400).json({ error: 'Passcode is required.' });
-      return;
-    }
+  app.post(
+    '/api/admin/login',
+    asyncRoute(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const passcode = typeof body.passcode === 'string' ? body.passcode : '';
+      if (!passcode) {
+        res.status(400).json({ error: 'Passcode is required.' });
+        return;
+      }
 
-    const status = getAdminAuthStatus();
-    if (!status.envConfigured && !status.claimed) {
-      res.status(400).json({
-        error: 'No admin passcode has been configured yet. Create your first-run passcode.',
-      });
-      return;
-    }
+      const status = await getAdminAuthStatus();
+      if (!status.envConfigured && !status.claimed) {
+        res.status(400).json({
+          error: 'No admin passcode has been configured yet. Create your first-run passcode.',
+        });
+        return;
+      }
 
-    if (!verifyAdminPasscode(passcode)) {
-      res.status(401).json({ error: 'Invalid admin passcode.' });
-      return;
-    }
+      if (!(await verifyAdminPasscode(passcode))) {
+        res.status(401).json({ error: 'Invalid admin passcode.' });
+        return;
+      }
 
-    const session = issueAdminToken();
-    res.json(session);
-  });
+      res.json(issueAdminToken());
+    })
+  );
 
-  app.get('/api/admin/inquiries', requireAdminAuth, (_req, res) => {
-    try {
-      const inquiries = listInquiries();
-      res.json({ inquiries });
-    } catch (err) {
-      console.error('Failed to list inquiries:', err);
-      res.status(500).json({ error: 'Unable to load customer inquiries.' });
-    }
-  });
+  app.get(
+    '/api/admin/customers',
+    requireAdminAuth,
+    asyncRoute(async (_req, res) => {
+      res.json({ customers: await listAdminCustomerAccounts() });
+    })
+  );
 
-  app.patch('/api/admin/inquiries/:id', requireAdminAuth, (req, res) => {
+  app.post(
+    '/api/admin/customers/:id/reset-password',
+    requireAdminAuth,
+    asyncRoute(async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid customer ID.' });
+        return;
+      }
+
+      const temporaryPassword = randomBytes(12).toString('base64url');
+      const { salt, hash } = createPasswordRecord(temporaryPassword);
+      const reset = await resetCustomerPassword(id, salt, hash);
+      if (!reset) {
+        res.status(404).json({ error: 'Customer account not found.' });
+        return;
+      }
+      res.json({ temporaryPassword });
+    })
+  );
+
+  app.get(
+    '/api/admin/inquiries',
+    requireAdminAuth,
+    asyncRoute(async (_req, res) => {
+      res.json({ inquiries: await listInquiries() });
+    })
+  );
+
+  app.patch(
+    '/api/admin/inquiries/:id',
+    requireAdminAuth,
+    asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid inquiry ID.' });
@@ -513,18 +583,19 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const updated = updateInquiryStatus(id, status, paymentStatus, adminNotes);
+    const updated = await updateInquiryStatus(id, status, paymentStatus, adminNotes);
     if (!updated) {
       res.status(404).json({ error: 'Inquiry not found.' });
       return;
     }
 
-    res.json({ inquiry: updated });
-  });
+      res.json({ inquiry: updated });
+    })
+  );
 
-  app.get('/api/admin/systems', requireAdminAuth, (_req, res) => {
+  app.get('/api/admin/systems', requireAdminAuth, async (_req, res) => {
     try {
-      const systems = listSystems(true);
+      const systems = await listSystems(true);
       res.json({ systems });
     } catch (err) {
       console.error('Failed to list admin systems:', err);
@@ -532,7 +603,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/admin/systems', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/systems', requireAdminAuth, async (req, res) => {
     const parsed = validateSystemPayload((req.body || {}) as Record<string, unknown>);
     if ('error' in parsed) {
       res.status(400).json({ error: parsed.error });
@@ -540,7 +611,7 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const system = createSystem(parsed.data);
+      const system = await createSystem(parsed.data);
       res.status(201).json({ system });
     } catch (err) {
       console.error('Failed to create system:', err);
@@ -548,7 +619,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.put('/api/admin/systems/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/systems/:id', requireAdminAuth, async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid system ID.' });
@@ -562,7 +633,7 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const updated = updateSystem(id, parsed.data);
+      const updated = await updateSystem(id, parsed.data);
       if (!updated) {
         res.status(404).json({ error: 'System not found.' });
         return;
@@ -574,22 +645,26 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.delete('/api/admin/systems/:id', requireAdminAuth, (req, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      res.status(400).json({ error: 'Invalid system ID.' });
-      return;
-    }
+  app.delete(
+    '/api/admin/systems/:id',
+    requireAdminAuth,
+    asyncRoute(async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid system ID.' });
+        return;
+      }
 
-    const removed = deleteSystem(id);
-    if (!removed) {
-      res.status(404).json({ error: 'System not found.' });
-      return;
-    }
-    res.json({ deleted: true });
-  });
+      const removed = await deleteSystem(id);
+      if (!removed) {
+        res.status(404).json({ error: 'System not found.' });
+        return;
+      }
+      res.json({ deleted: true });
+    })
+  );
 
-  app.put('/api/admin/payment-settings', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/payment-settings', requireAdminAuth, async (req, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const bankName = typeof body.bankName === 'string' ? body.bankName.trim() : '';
     const accountName = typeof body.accountName === 'string' ? body.accountName.trim() : '';
@@ -614,7 +689,7 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const updated = updatePaymentSettings({
+      const updated = await updatePaymentSettings({
         bankName,
         accountName,
         accountNumber,

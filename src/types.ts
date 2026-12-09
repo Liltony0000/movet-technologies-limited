@@ -84,6 +84,10 @@ export interface CustomerProfile {
   createdAt: string;
 }
 
+export interface AdminCustomerAccount extends CustomerProfile {
+  lastLoginAt: string | null;
+}
+
 export interface PaymentSettings {
   bankName: string;
   accountName: string;
